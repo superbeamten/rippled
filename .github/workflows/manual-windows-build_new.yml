@@ -1,0 +1,337 @@
+name: Manual Windows Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag, branch, or commit SHA to build. Leave empty to use the ref from which this workflow was started."
+        required: false
+        type: string
+        default: ""
+
+      build_type:
+        description: "Build configuration."
+        required: true
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
+
+      include_tests:
+        description: "Build the unit-test support into xrpld (enables xrpld --unittest)."
+        required: true
+        type: boolean
+        default: false
+
+      release_tag:
+        description: "Optional GitHub Release tag. Defaults to the build ref with a -windows suffix."
+        required: false
+        type: string
+        default: ""
+
+      publish_release:
+        description: "Publish the executable and configuration files to a GitHub Release."
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BUILD_DIR: build
+
+jobs:
+  build-windows:
+    name: Build xrpld.exe (${{ inputs.build_type }})
+    # XRPL currently tests Windows builds with Visual Studio 2026.
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Resolve build ref and release tag
+        id: meta
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          WORKFLOW_REF: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          REF="${INPUT_REF:-${WORKFLOW_REF}}"
+          if [[ -z "${REF}" ]]; then
+            echo "No build ref was provided and GitHub did not supply a workflow ref." >&2
+            exit 1
+          fi
+
+          RELEASE_BASE="${REF#refs/tags/}"
+          RELEASE_BASE="${RELEASE_BASE#refs/heads/}"
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-${RELEASE_BASE}}"
+
+          # Keep Windows assets separate from upstream release assets.
+          if [[ "${RELEASE_TAG,,}" != *-windows ]]; then
+            RELEASE_TAG="${RELEASE_TAG}-windows"
+          fi
+
+          echo "ref=${REF}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Build ref: ${REF}"
+          echo "Release tag: ${RELEASE_TAG}"
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Detect release version from the checked-out tag
+        id: source
+        env:
+          BUILD_REF: ${{ steps.meta.outputs.ref }}
+        run: |
+          set -euo pipefail
+
+          TAG_NAME=""
+          case "${BUILD_REF}" in
+            refs/tags/*)
+              TAG_NAME="${BUILD_REF#refs/tags/}"
+              ;;
+            refs/heads/*|refs/pull/*)
+              # A branch or pull-request build is a development build.
+              ;;
+            *)
+              # A short ref such as "3.5.0" is treated as a tag only if that
+              # exact tag exists in the checked-out repository.
+              if git show-ref --quiet --verify "refs/tags/${BUILD_REF}"; then
+                TAG_NAME="${BUILD_REF}"
+              fi
+              ;;
+          esac
+
+          RELEASE_VERSION=""
+          if [[ -n "${TAG_NAME}" ]]; then
+            TAG_COMMIT="$(git rev-parse "refs/tags/${TAG_NAME}^{commit}")"
+            HEAD_COMMIT="$(git rev-parse HEAD)"
+            if [[ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]]; then
+              echo "Tag ${TAG_NAME} does not point to the checked-out commit." >&2
+              exit 1
+            fi
+
+            # Do not interpret this workflow's own *-windows asset tag as the
+            # upstream xrpld application version.
+            if [[ "${TAG_NAME}" != *-windows && "${TAG_NAME}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$ ]]; then
+              RELEASE_VERSION="${TAG_NAME}"
+            fi
+          fi
+
+          if [[ -n "${RELEASE_VERSION}" ]]; then
+            echo "release_version=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
+            echo "Building release version: ${RELEASE_VERSION}"
+          else
+            echo "release_version=" >> "${GITHUB_OUTPUT}"
+            echo "No semantic-version release tag selected; this will be a development build."
+          fi
+
+          echo "Source commit: $(git rev-parse HEAD)"
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Conan
+        run: |
+          python -m pip install --upgrade "conan>=2.0,<3.0"
+          conan --version
+
+      # Use XRPL's maintained action so its global configuration, CI profile,
+      # and current xrplf Conan remote stay in sync with the checked-out source.
+      - name: Configure Conan
+        uses: ./.github/actions/setup-conan
+
+      - name: Cache Conan packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.conan2/p
+          key: conan-windows-vs2026-${{ inputs.build_type }}-tests_${{ inputs.include_tests }}-${{ hashFiles('conan.lock', 'conanfile.py', 'conan/profiles/**', 'conan/global.conf') }}
+          restore-keys: |
+            conan-windows-vs2026-${{ inputs.build_type }}-tests_${{ inputs.include_tests }}-
+            conan-windows-vs2026-${{ inputs.build_type }}-
+            conan-windows-vs2026-
+
+      - name: Determine build parallelism
+        id: resources
+        shell: pwsh
+        run: |
+          $jobs = [Environment]::ProcessorCount
+          "value=$jobs" >> $env:GITHUB_OUTPUT
+
+      - name: Install dependencies with Conan
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+          INCLUDE_TESTS: ${{ inputs.include_tests }}
+          BUILD_JOBS: ${{ steps.resources.outputs.value }}
+        run: |
+          set -euo pipefail
+
+          TESTS=False
+          if [[ "${INCLUDE_TESTS}" == "true" ]]; then
+            TESTS=True
+          fi
+
+          conan install . \
+            --profile:all ci \
+            --build=missing \
+            --conf:all "tools.cmake.cmaketoolchain:generator=Visual Studio 18 2026" \
+            --options:host="&:xrpld=True" \
+            --options:host="&:tests=${TESTS}" \
+            --settings:all "build_type=${BUILD_TYPE}" \
+            --conf:all "tools.build:jobs=${BUILD_JOBS}" \
+            --conf:all tools.build:verbosity=quiet \
+            --conf:all tools.compilation:verbosity=quiet
+
+      - name: Configure CMake
+        shell: pwsh
+        env:
+          INCLUDE_TESTS: ${{ inputs.include_tests }}
+          XRPLD_RELEASE_VERSION: ${{ steps.source.outputs.release_version }}
+        run: |
+          $cmakeVersionText = cmake --version | Select-Object -First 1
+          $cmakeVersion = [version]($cmakeVersionText -replace '^cmake version\s+', '')
+          if ($cmakeVersion -lt [version]'4.2') {
+            throw "CMake 4.2 or newer is required for the Visual Studio 18 2026 generator. Found: $cmakeVersion"
+          }
+
+          $tests = if ($env:INCLUDE_TESTS -eq 'true') { 'ON' } else { 'OFF' }
+          $toolchain = Join-Path $env:GITHUB_WORKSPACE "$env:BUILD_DIR/generators/conan_toolchain.cmake"
+          if (-not (Test-Path $toolchain)) {
+            throw "Conan toolchain file was not found: $toolchain"
+          }
+
+          if ($env:XRPLD_RELEASE_VERSION) {
+            $env:FORCE_XRPLD_VERSION = $env:XRPLD_RELEASE_VERSION
+            Write-Host "Setting xrpld version to $env:FORCE_XRPLD_VERSION"
+          }
+          else {
+            Remove-Item Env:FORCE_XRPLD_VERSION -ErrorAction SilentlyContinue
+            Write-Host "No release tag selected; CMake will use the development version."
+          }
+
+          cmake --version
+          cmake -S . -B $env:BUILD_DIR `
+            -G "Visual Studio 18 2026" `
+            -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=$toolchain" `
+            -Dxrpld=ON `
+            "-Dtests=$tests"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build xrpld
+        shell: pwsh
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+          BUILD_JOBS: ${{ steps.resources.outputs.value }}
+        run: |
+          cmake --build $env:BUILD_DIR `
+            --config $env:BUILD_TYPE `
+            --parallel $env:BUILD_JOBS `
+            --target xrpld
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package executable and configuration files
+        id: package
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+          BUILD_REF: ${{ steps.meta.outputs.ref }}
+          EXPECTED_VERSION: ${{ steps.source.outputs.release_version }}
+        run: |
+          set -euo pipefail
+
+          SLUG="${BUILD_REF//\//-}"
+          SLUG="${SLUG//:/-}"
+          PACKAGE_DIR="xrpld-windows-${SLUG}-${BUILD_TYPE}"
+          mkdir -p "${PACKAGE_DIR}"
+
+          EXE="${BUILD_DIR}/${BUILD_TYPE}/xrpld.exe"
+          if [[ ! -f "${EXE}" ]]; then
+            EXE="$(find "${BUILD_DIR}" -type f -name xrpld.exe -print -quit)"
+          fi
+          if [[ -z "${EXE}" || ! -f "${EXE}" ]]; then
+            echo "xrpld.exe was not found under ${BUILD_DIR}." >&2
+            exit 1
+          fi
+
+          test -f cfg/xrpld-example.cfg
+          test -f cfg/validators-example.txt
+          cp "${EXE}" "${PACKAGE_DIR}/xrpld.exe"
+          cp cfg/xrpld-example.cfg "${PACKAGE_DIR}/xrpld.cfg"
+          cp cfg/validators-example.txt "${PACKAGE_DIR}/validators.txt"
+
+          VERSION_OUTPUT="$("${PACKAGE_DIR}/xrpld.exe" --version)"
+          VERSION_LINE="$(printf '%s\n' "${VERSION_OUTPUT}" | head -n 1)"
+          PREFIX="xrpld version "
+          if [[ "${VERSION_LINE}" != "${PREFIX}"* ]]; then
+            echo "Unexpected xrpld --version output: ${VERSION_LINE}" >&2
+            exit 1
+          fi
+          ACTUAL_VERSION="${VERSION_LINE#${PREFIX}}"
+          echo "${VERSION_OUTPUT}"
+
+          if [[ -n "${EXPECTED_VERSION}" && "${ACTUAL_VERSION}" != "${EXPECTED_VERSION}" ]]; then
+            echo "Version mismatch: expected ${EXPECTED_VERSION}, got ${ACTUAL_VERSION}." >&2
+            exit 1
+          fi
+          if [[ -z "${EXPECTED_VERSION}" && "${ACTUAL_VERSION}" != 0.0.0-dev+* ]]; then
+            echo "A non-tag build should report 0.0.0-dev+<commit>, got ${ACTUAL_VERSION}." >&2
+            exit 1
+          fi
+
+          echo "pkg_dir=${PACKAGE_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "version=${ACTUAL_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.package.outputs.pkg_dir }}
+          path: ${{ steps.package.outputs.pkg_dir }}/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.release_tag }}
+          PACKAGE_DIR: ${{ steps.package.outputs.pkg_dir }}
+          VERSION: ${{ steps.package.outputs.version }}
+          SOURCE_REF: ${{ steps.meta.outputs.ref }}
+          TARGET_SHA: ${{ steps.package.outputs.sha }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Creating release ${TAG}"
+            NOTES="$(printf 'Windows %s build of xrpld %s.\n\nSource ref: %s\nSource commit: %s' \
+              "${BUILD_TYPE}" "${VERSION}" "${SOURCE_REF}" "${TARGET_SHA}")"
+            gh release create "${TAG}" \
+              --title "${TAG}" \
+              --notes "${NOTES}" \
+              --target "${TARGET_SHA}"
+          else
+            echo "Release ${TAG} already exists; replacing its Windows assets."
+          fi
+
+          gh release upload "${TAG}" \
+            "${PACKAGE_DIR}/xrpld.exe" \
+            "${PACKAGE_DIR}/xrpld.cfg" \
+            "${PACKAGE_DIR}/validators.txt" \
+            --clobber
